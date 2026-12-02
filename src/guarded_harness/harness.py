@@ -18,13 +18,20 @@ from smolagents.tools import Tool
 from smolagents.utils import AgentError, AgentExecutionError, AgentGenerationError, AgentToolCallError
 
 from .audit import AuditLog
+from .completion import CompletionSpec, TaskKind, text_version
 from .gate import ApprovalRequired, Gate, GateError, PendingApproval
 from .sandbox import Sandbox, SandboxError
-from .state_store import RunState, StateStore, StepState
+from .state_store import RunState, StateStore, StepState, StopReason
 
 
 class _RunCancelled(Exception):
     pass
+
+
+class _BudgetStop(Exception):
+    def __init__(self, reason: StopReason):
+        super().__init__(reason.value)
+        self.reason = reason
 
 
 class _HarnessAgent(ToolCallingAgent):
@@ -89,12 +96,15 @@ class Harness:
         allowed_tools: Collection[str] | None = None,
         state_dir: Path | None = None,
         max_steps: int = 20,
+        max_tokens: int | None = None,
     ):
         # 普通工具由调用方提供。文件读写和测试命令统一由 Sandbox 提供。
         if Sandbox.TOOL_NAMES.intersection(tool.name for tool in tools):
             raise ValueError("Register repository file and test tools by providing a Sandbox.")
         if max_steps <= 0:
             raise ValueError("max_steps must be positive.")
+        if max_tokens is not None and max_tokens <= 0:
+            raise ValueError("max_tokens must be positive.")
         state_dir = Path(state_dir).resolve() if state_dir is not None else None
         if state_dir is not None and sandbox is not None and state_dir.is_relative_to(sandbox.root):
             raise ValueError("Keep checkpoints and audit logs outside the tool-accessible workspace.")
@@ -103,6 +113,7 @@ class Harness:
         self._sandbox = sandbox
         self._store = StateStore(state_dir) if state_dir is not None else None
         self._max_steps = max_steps
+        self._max_tokens = max_tokens
         self._state: RunState | None = None
         sandbox_tools = sandbox.tools(cancel=self._cancel) if sandbox is not None else []
         self._agent = _HarnessAgent([*tools, *sandbox_tools], model, self._dispatch, self._prepare)
@@ -113,16 +124,34 @@ class Harness:
     def run_id(self) -> str | None:
         return self._state.id if self._state is not None else None
 
-    def run(self, task: str, *, plan: list[str] | None = None) -> Any:
+    def run(self, task: str, *, plan: list[str] | None = None, completion: CompletionSpec | None = None) -> Any:
         """Start a run, or return the approval currently blocking this Harness."""
         with self._lock:
             if self._state is not None and self._state.status == "WAITING_APPROVAL":
                 with self._session(self._state.id) as state:
                     return self._result(state)
+            snapshot = None
+            if completion is not None:
+                if self._sandbox is None:
+                    raise ValueError("Repository completion checks require a Sandbox.")
+                completion = completion.configured(self._sandbox)
+                snapshot = self._sandbox.workspace_snapshot()
+            version = snapshot.version if snapshot is not None else None
+            if snapshot is None and self._sandbox is not None and self._store is not None:
+                version = self._sandbox.workspace_version()
             run_id = uuid4().hex
             with self._session(run_id, create=True):
                 self._gate.start_run()
-                self._state = RunState(run_id, task, list(plan or []), self._max_steps, self._workspace_version())
+                self._state = RunState(
+                    run_id,
+                    task,
+                    list(plan or []),
+                    self._max_steps,
+                    version,
+                    max_tokens=self._max_tokens,
+                    completion=completion,
+                    baseline_files=snapshot.files if snapshot is not None else {},
+                )
                 self._save()
                 self._audit("run", "STARTED")
                 return self._drive()
@@ -201,12 +230,15 @@ class Harness:
             )
 
     def _workspace_version(self) -> str | None:
-        return self._sandbox.workspace_version() if self._store is not None and self._sandbox is not None else None
+        checked_run = self._state is not None and self._state.completion is not None
+        if self._sandbox is not None and (self._store is not None or checked_run):
+            return self._sandbox.workspace_version()
+        return None
 
     def _check_recovery(self, state: RunState) -> bool:
         if state.in_flight is not None:
             if state.status != "UNKNOWN_RESULT":
-                self._stop("UNKNOWN_RESULT", call_id=state.in_flight)
+                self._stop(StopReason.UNKNOWN_RESULT, call_id=state.in_flight)
             return False
         if state.status in {"COMPLETED", "STOPPED", "WORKSPACE_CHANGED", "UNKNOWN_RESULT"}:
             return state.status != "WORKSPACE_CHANGED" and state.status != "UNKNOWN_RESULT"
@@ -219,15 +251,15 @@ class Harness:
             self._gate.invalidate_approval()
             for item in state.evidence:
                 item["valid"] = False
-            self._stop("WORKSPACE_CHANGED", call_id=pending.call_id if pending is not None else None)
+            self._stop(StopReason.WORKSPACE_CHANGED, call_id=pending.call_id if pending is not None else None)
             return False
         return True
 
-    def _stop(self, reason: str, *, call_id: str | None = None, status: str | None = None) -> dict:
-        self._state.status = status or reason
-        self._state.stop_reason = reason
+    def _stop(self, reason: StopReason, *, call_id: str | None = None, status: str | None = None) -> dict:
+        self._state.status = status or reason.value
+        self._state.stop_reason = reason.value
         self._save()
-        self._audit("state", reason, call_id=call_id)
+        self._audit("state", reason.value, call_id=call_id)
         return self._result(self._state)
 
     def _result(self, state: RunState) -> Any:
@@ -239,12 +271,12 @@ class Harness:
 
     def _interrupted(self) -> dict:
         if self._state.in_flight is not None:
-            return self._stop("UNKNOWN_RESULT", call_id=self._state.in_flight)
-        return self._stop("INTERRUPTED")
+            return self._stop(StopReason.UNKNOWN_RESULT, call_id=self._state.in_flight)
+        return self._stop(StopReason.INTERRUPTED)
 
     def _prepare(self, calls: list[ToolCall], step: ActionStep) -> None:
         model_output = step.model_output if isinstance(step.model_output, str) else None
-        tokens = step.token_usage.total_tokens if step.token_usage is not None else 0
+        tokens = step.token_usage.total_tokens if step.token_usage is not None else None
         saved_calls = []
         for call in calls:
             saved = asdict(call)
@@ -256,6 +288,19 @@ class Harness:
             saved_calls.append(saved)
         self._state.current = StepState(step.step_number, saved_calls, model_output, tokens=tokens)
         self._save()
+        self._check_token_budget()
+
+    def _check_token_budget(self) -> None:
+        state = self._state
+        if state.max_tokens is None:
+            return
+        usage = [step.tokens for step in state.steps]
+        if state.current is not None:
+            usage.append(state.current.tokens)
+        if any(tokens is None for tokens in usage):
+            raise _BudgetStop(StopReason.TOKEN_USAGE_UNAVAILABLE)
+        if sum(tokens for tokens in usage if tokens is not None) >= state.max_tokens:
+            raise _BudgetStop(StopReason.TOKEN_BUDGET)
 
     def _memory_step(self, step: StepState) -> ActionStep:
         now = time.time()
@@ -276,9 +321,12 @@ class Harness:
         state.stop_reason = None
         plan = "\n".join(f"- {item}" for item in state.plan)
         task = f"{state.task}\n\nPlan:\n{plan}" if plan else state.task
+        if state.completion is not None:
+            task += f"\n\nCompletion requirements:\n{state.completion.instructions()}"
         self._agent.memory.steps = [TaskStep(task), *(self._memory_step(step) for step in state.steps)]
         try:
             while state.current is not None or len(state.steps) < state.max_steps:
+                self._check_token_budget()
                 if state.current is None:
                     number = len(state.steps) + 1
                     memory = ActionStep(step_number=number, timing=Timing(start_time=time.time()))
@@ -286,7 +334,7 @@ class Harness:
                         for _ in self._agent._step_stream(memory):
                             pass
                     except AgentGenerationError:
-                        self._stop("INTERRUPTED")
+                        self._stop(StopReason.INTERRUPTED)
                         raise
                     except AgentError as error:
                         self._prepare([], memory)
@@ -316,7 +364,9 @@ class Harness:
             return self._result(state)
         except (KeyboardInterrupt, _RunCancelled):
             return self._interrupted()
-        return self._stop("MAX_STEPS", status="STOPPED")
+        except _BudgetStop as stopped:
+            return self._stop(stopped.reason, status="STOPPED")
+        return self._stop(StopReason.MAX_STEPS, status="STOPPED")
 
     def _dispatch(self, call: ToolCall, *, approval: PendingApproval | None = None) -> ToolOutput:
         # 所有工具先过 Gate。拒绝结果带回原始调用 ID，工具函数不会执行。
@@ -325,9 +375,11 @@ class Harness:
         state = self._state
         try:
             self._gate.authorize(call, approval=approval)
+            if call.name == "final_answer" and state.completion is not None:
+                self._check_completion(call)
         except ApprovalRequired:
             state.status = "WAITING_APPROVAL"
-            state.stop_reason = "APPROVAL_REQUIRED"
+            state.stop_reason = StopReason.APPROVAL_REQUIRED.value
             self._save()
             self._audit("approval", "WAITING_APPROVAL", actor="model", call=call)
             raise
@@ -344,11 +396,18 @@ class Harness:
                 state.in_flight = call.id
                 self._save()
             self._audit("execution", "STARTED", call=call)
+            test_version = None
+            if (
+                call.name == "run_test"
+                and state.completion is not None
+                and state.completion.kind is TaskKind.TEST_REPAIR
+            ):
+                test_version = self._test_version()
             try:
                 result = self._agent.execute_tool_call(call.name, call.arguments or {})
             except AgentExecutionError as error:
                 if approval is not None:
-                    failure = self._stop("UNKNOWN_RESULT", call_id=call.id)
+                    failure = self._stop(StopReason.UNKNOWN_RESULT, call_id=call.id)
                     return ToolOutput(call.id, failure, False, f"Error: {error}", call)
                 output = ToolOutput(call.id, error.dict(), False, f"Error: {error}", call)
                 self._audit("execution", "FAILED", call=call)
@@ -361,15 +420,7 @@ class Harness:
                         for item in state.evidence:
                             item["valid"] = False
                 if call.name in Sandbox.TOOL_NAMES:
-                    state.evidence.append(
-                        {
-                            "tool_call_id": call.id,
-                            "tool": call.name,
-                            "workspace_version": state.workspace_version,
-                            "result": result if call.name != "read_file" else call.arguments["path"],
-                            "valid": True,
-                        }
-                    )
+                    self._record_evidence(call, result, test_version)
                 self._audit("execution", "FINISHED", call=call)
 
         step = state.current
@@ -382,3 +433,43 @@ class Harness:
         self._save()
         self._audit("checkpoint", "CALL_SAVED", call=call)
         return output
+
+    def _check_completion(self, call: ToolCall) -> None:
+        state = self._state
+        try:
+            snapshot = self._sandbox.workspace_snapshot()
+        except (OSError, SandboxError) as error:
+            raise GateError(call.id, "INCOMPLETE", "The current workspace could not be verified.") from error
+        missing = state.completion.missing(self._sandbox, snapshot, state.baseline_files, state.evidence)
+        if missing:
+            raise GateError(call.id, "INCOMPLETE", " ".join(missing))
+        self._audit("completion", "ALLOWED", call=call)
+
+    def _test_version(self) -> str | None:
+        try:
+            return self._sandbox.workspace_version()
+        except (OSError, SandboxError):
+            return None
+
+    def _record_evidence(self, call: ToolCall, result: Any, test_version: str | None) -> None:
+        state = self._state
+        evidence = {
+            "tool_call_id": call.id,
+            "tool": call.name,
+            "workspace_version": state.workspace_version,
+            "result": result,
+            "valid": True,
+        }
+        if call.name == "read_file":
+            evidence.update(result=call.arguments["path"], file_version=text_version(result))
+        if call.name == "write_file":
+            evidence["file_version"] = text_version(call.arguments["content"])
+        if call.name == "run_test":
+            evidence["command"] = call.arguments["command"]
+            if state.completion is not None and state.completion.kind is TaskKind.TEST_REPAIR:
+                # 测试前后都核对版本，测试期间发生的变化也会使这次证据失效。
+                evidence.update(
+                    workspace_version=test_version,
+                    valid=test_version is not None and test_version == self._test_version(),
+                )
+        state.evidence.append(evidence)

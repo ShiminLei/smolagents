@@ -1,4 +1,6 @@
 import fcntl
+import os
+import py_compile
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -45,6 +47,21 @@ def test_command_environment_and_output_are_bounded(tmp_path, monkeypatch):
     assert result["truncated"]
     assert result["output"].startswith("None\n")
     assert len(result["output"].encode()) == 64
+
+
+def test_python_test_runs_current_source_even_with_stale_bytecode(tmp_path):
+    source = tmp_path / "solution.py"
+    source.write_text("VALUE = 1\n")
+    original_time = source.stat()
+    py_compile.compile(str(source), doraise=True)
+    source.write_text("VALUE = 2\n")
+    # 模拟同一时间戳、相同字节数的编辑，使旧 pyc 看起来仍然有效。
+    os.utime(source, ns=(original_time.st_atime_ns, original_time.st_mtime_ns))
+    command = [sys.executable, "-c", "from solution import VALUE; assert VALUE == 2"]
+
+    result = Sandbox(tmp_path, test_commands={"unit": command}).run_test("unit")
+
+    assert result["exit_code"] == 0, result["output"]
 
 
 @pytest.mark.parametrize("cancelled", [False, True])

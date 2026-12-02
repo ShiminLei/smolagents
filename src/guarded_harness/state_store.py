@@ -5,10 +5,22 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from .checkpoint import Checkpoint
+from .completion import CompletionSpec, TaskKind
+
+
+class StopReason(str, Enum):
+    MAX_STEPS = "MAX_STEPS"
+    TOKEN_BUDGET = "TOKEN_BUDGET"
+    TOKEN_USAGE_UNAVAILABLE = "TOKEN_USAGE_UNAVAILABLE"
+    INTERRUPTED = "INTERRUPTED"
+    UNKNOWN_RESULT = "UNKNOWN_RESULT"
+    WORKSPACE_CHANGED = "WORKSPACE_CHANGED"
+    APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
 
 
 @dataclass
@@ -20,7 +32,7 @@ class StepState:
     error: str | None = None
     final: bool = False
     answer: Any = None
-    tokens: int = 0
+    tokens: int | None = None
 
 
 @dataclass
@@ -30,6 +42,9 @@ class RunState:
     plan: list[str]
     max_steps: int
     workspace_version: str | None
+    max_tokens: int | None = None
+    completion: CompletionSpec | None = None
+    baseline_files: dict[str, str] = field(default_factory=dict)
     status: str = "RUNNING"
     stop_reason: str | None = None
     steps: list[StepState] = field(default_factory=list)
@@ -48,6 +63,10 @@ class RunState:
         data["steps"] = [StepState(**step) for step in data["steps"]]
         if data["current"] is not None:
             data["current"] = StepState(**data["current"])
+        if (spec := data.get("completion")) is not None:
+            data["completion"] = CompletionSpec(
+                TaskKind(spec["kind"]), spec["report_path"], tuple(spec["required_tests"])
+            )
         return cls(**data)
 
 

@@ -6,9 +6,11 @@ import selectors
 import signal
 import stat
 import subprocess
+import tempfile
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 
@@ -17,6 +19,12 @@ from smolagents.tools import Tool, tool
 
 class SandboxError(ValueError):
     """An operation fell outside the configured execution boundary."""
+
+
+@dataclass(frozen=True)
+class WorkspaceSnapshot:
+    version: str
+    files: dict[str, str]
 
 
 class Sandbox:
@@ -130,15 +138,23 @@ class Sandbox:
                 stream.write(data)
         return path
 
+    @property
+    def test_command_names(self) -> tuple[str, ...]:
+        return tuple(self._commands)
+
     def check_command(self, command: str) -> None:
         if command not in self._commands:
             raise SandboxError("The test command is not in the allowlist.")
 
     def workspace_version(self) -> str:
-        """Fingerprint workspace inputs without following links or reading tool caches."""
+        return self.workspace_snapshot().version
+
+    def workspace_snapshot(self) -> WorkspaceSnapshot:
+        """Fingerprint the workspace and its individual regular files."""
         ignored = self._SENSITIVE | {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
         digest = hashlib.sha256(os.fsencode(self.root))
         digest.update(repr(sorted(self._commands.items())).encode())
+        versions = {}
         for directory, folders, files, fd in os.fwalk(self.root, follow_symlinks=False):
             entries = sorted(name for name in folders + files if name.casefold() not in ignored)
             folders[:] = sorted(name for name in folders if name.casefold() not in ignored)
@@ -155,8 +171,9 @@ class Sandbox:
                             raise SandboxError("The workspace changed while fingerprinting it.")
                         for chunk in iter(lambda: stream.read(128 * 1024), b""):
                             entry.update(chunk)
+                    versions[path.as_posix()] = entry.hexdigest()
                 digest.update(os.fsencode(path) + b"\0" + str(metadata.st_mode).encode() + b"\0" + entry.digest())
-        return digest.hexdigest()
+        return WorkspaceSnapshot(digest.hexdigest(), versions)
 
     def run_test(self, command: str, *, cancel: Event | None = None) -> dict:
         self.check_command(command)
@@ -165,15 +182,25 @@ class Sandbox:
 
         argv = self._commands[command]
         # 参数来自可信配置。独立进程组让超时和取消能同时清理测试及其子进程。
-        with subprocess.Popen(
-            argv,
-            cwd=self.root,
-            env={"PATH": os.defpath, "LC_ALL": "C", "PYTHONIOENCODING": "utf-8"},
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        ) as process:
+        with (
+            tempfile.TemporaryDirectory(prefix="harness-pyc-") as cache_dir,
+            subprocess.Popen(
+                argv,
+                cwd=self.root,
+                env={
+                    "PATH": os.defpath,
+                    "LC_ALL": "C",
+                    "PYTHONIOENCODING": "utf-8",
+                    # 避免同一秒内等长编辑时，Python 测试读到工作区的旧字节码。
+                    "PYTHONPYCACHEPREFIX": cache_dir,
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            ) as process,
+        ):
             assert process.stdout is not None
             output = bytearray()
             truncated = False
