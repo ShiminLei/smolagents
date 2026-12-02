@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from uuid import uuid4
 
 from smolagents.memory import ToolCall
@@ -61,9 +61,32 @@ class Gate:
         return self._pending
 
     def start_run(self) -> None:
+        self._pending = None
+        self._used_approvals.clear()
         self._last_action = None
         self._consecutive = 0
         self._write_calls.clear()
+
+    def snapshot(self) -> dict:
+        return {
+            "pending": asdict(self._pending) if self._pending is not None else None,
+            "used_approvals": self._used_approvals.copy(),
+            "write_calls": sorted(self._write_calls),
+            "last_action": self._last_action,
+            "consecutive": self._consecutive,
+        }
+
+    def restore(self, snapshot: dict) -> None:
+        pending = snapshot["pending"]
+        self._pending = PendingApproval(**pending) if pending is not None else None
+        self._used_approvals = snapshot["used_approvals"].copy()
+        self._write_calls = set(snapshot["write_calls"])
+        action = snapshot["last_action"]
+        self._last_action = tuple(action) if action is not None else None
+        self._consecutive = snapshot["consecutive"]
+
+    def invalidate_approval(self) -> None:
+        self._pending = None
 
     def authorize(self, call: ToolCall, *, approval: PendingApproval | None = None) -> None:
         try:

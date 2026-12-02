@@ -134,6 +134,30 @@ class Sandbox:
         if command not in self._commands:
             raise SandboxError("The test command is not in the allowlist.")
 
+    def workspace_version(self) -> str:
+        """Fingerprint workspace inputs without following links or reading tool caches."""
+        ignored = self._SENSITIVE | {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+        digest = hashlib.sha256(os.fsencode(self.root))
+        digest.update(repr(sorted(self._commands.items())).encode())
+        for directory, folders, files, fd in os.fwalk(self.root, follow_symlinks=False):
+            entries = sorted(name for name in folders + files if name.casefold() not in ignored)
+            folders[:] = sorted(name for name in folders if name.casefold() not in ignored)
+            for name in entries:
+                path = Path(directory, name).relative_to(self.root)
+                metadata = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                entry = hashlib.sha256()
+                if stat.S_ISLNK(metadata.st_mode):
+                    entry.update(os.fsencode(os.readlink(name, dir_fd=fd)))
+                elif stat.S_ISREG(metadata.st_mode):
+                    file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                    with os.fdopen(file_fd, "rb") as stream:
+                        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                            raise SandboxError("The workspace changed while fingerprinting it.")
+                        for chunk in iter(lambda: stream.read(128 * 1024), b""):
+                            entry.update(chunk)
+                digest.update(os.fsencode(path) + b"\0" + str(metadata.st_mode).encode() + b"\0" + entry.digest())
+        return digest.hexdigest()
+
     def run_test(self, command: str, *, cancel: Event | None = None) -> dict:
         self.check_command(command)
         if cancel is not None and cancel.is_set():
