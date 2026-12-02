@@ -66,7 +66,10 @@ def test_test_repair_requires_new_successful_test_after_source_changes(tmp_path)
     source.write_text("VALUE = 0\n")
     (root / "test_solution.py").write_text("from solution import VALUE\n\ndef test_value():\n    assert VALUE > 0\n")
     state_dir = tmp_path / "state"
-    sandbox = Sandbox(root, test_commands={"unit": [sys.executable, "-m", "pytest", "-q", "test_solution.py"]})
+    # Phoenix 随上游测试依赖安装，但这个合成仓库的 pytest 用例只需要内置插件。
+    sandbox = Sandbox(
+        root, test_commands={"unit": [sys.executable, "-m", "pytest", "-p", "no:phoenix", "-q", "test_solution.py"]}
+    )
     model = ScriptedModel(
         write("fix", source.name, "VALUE = 1\n"),
         [make_call("first_test", "run_test", command="unit")],
