@@ -1,6 +1,8 @@
 """Connect ToolCallingAgent's model loop to the Harness tool dispatcher."""
 
-from collections.abc import Callable, Generator
+import json
+from collections.abc import Callable, Collection, Generator
+from threading import Event, Lock
 from typing import Any
 
 from smolagents.agents import ToolCallingAgent, ToolOutput
@@ -9,12 +11,19 @@ from smolagents.models import ChatMessage, Model
 from smolagents.tools import Tool
 from smolagents.utils import AgentExecutionError, AgentToolCallError
 
+from .gate import ApprovalRequired, Gate, GateError, PendingApproval
+from .sandbox import Sandbox
+
 
 class _HarnessAgent(ToolCallingAgent):
     def __init__(self, tools: list[Tool], model: Model, dispatch: Callable[[ToolCall], ToolOutput]):
         # 继承模型调用和对话循环，把工具分发交给 Harness 提供的回调。
         super().__init__(tools=tools, model=model)
         self._dispatch = dispatch
+
+    def _substitute_state_variables(self, arguments: dict[str, str] | str) -> dict[str, Any] | str:
+        # Gate 校验的是实际执行的参数，执行前不再将字符串替换为内存变量。
+        return arguments
 
     def process_tool_calls(
         self, chat_message: ChatMessage, memory_step: ActionStep
@@ -47,17 +56,59 @@ class _HarnessAgent(ToolCallingAgent):
 class Harness:
     """Run repository tools through a single, serial dispatch point."""
 
-    def __init__(self, tools: list[Tool], model: Model):
-        self._agent = _HarnessAgent(tools, model, self._dispatch)
+    def __init__(
+        self,
+        tools: list[Tool],
+        model: Model,
+        *,
+        sandbox: Sandbox | None = None,
+        allowed_tools: Collection[str] | None = None,
+    ):
+        # 普通工具由调用方提供。文件读写和测试命令统一由 Sandbox 提供。
+        if Sandbox.TOOL_NAMES.intersection(tool.name for tool in tools):
+            raise ValueError("Register repository file and test tools by providing a Sandbox.")
+        self._cancel = Event()
+        self._lock = Lock()
+        sandbox_tools = sandbox.tools(cancel=self._cancel) if sandbox is not None else []
+        self._agent = _HarnessAgent([*tools, *sandbox_tools], model, self._dispatch)
+        allowed = self._agent.tools.keys() if allowed_tools is None else {*allowed_tools, "final_answer"}
+        self._gate = Gate(self._agent.tools, allowed, sandbox)
 
     def run(self, task: str) -> Any:
         """Run a task using the underlying Agent's model and memory loop."""
-        return self._agent.run(task)
+        with self._lock:
+            if self._gate.pending is not None:
+                return self._gate.pending.as_dict()
+            self._cancel.clear()
+            self._gate.start_run()
+            try:
+                return self._agent.run(task)
+            except ApprovalRequired as pause:
+                # 退出 Agent 循环，审批前既不执行写入，也不执行本轮剩余工具。
+                return pause.request.as_dict()
 
-    def _dispatch(self, call: ToolCall) -> ToolOutput:
-        # 工具执行统一经过这里。后续 Gate 的校验和审批会放在调用工具之前。
+    def approve(self, approval_id: str) -> Any:
+        """Approve and execute the pending write once in this process."""
+        with self._lock:
+            try:
+                approval = self._gate.take_approval(approval_id)
+            except GateError as error:
+                return error.as_dict()
+            call = ToolCall(approval.tool, json.loads(approval.arguments_json), approval.call_id)
+            return self._dispatch(call, approval=approval).output
+
+    def cancel(self) -> None:
+        """Signal cancellation to the current test process."""
+        self._cancel.set()
+
+    def _dispatch(self, call: ToolCall, *, approval: PendingApproval | None = None) -> ToolOutput:
+        # 所有工具先过 Gate。拒绝结果带回原始调用 ID，工具函数不会执行。
         try:
+            self._gate.authorize(call, approval=approval)
             result = self._agent.execute_tool_call(call.name, call.arguments or {})
+        except GateError as error:
+            failure = error.as_dict()
+            return ToolOutput(call.id, failure, False, f"Error: {json.dumps(failure, ensure_ascii=False)}", call)
         except AgentExecutionError as error:
             # 将失败作为这条调用的结果返回。即使 final_answer 失败，也不会结束任务。
             return ToolOutput(call.id, error.dict(), False, f"Error: {error}", call)
